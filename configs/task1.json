@@ -1,0 +1,7 @@
+{
+  "calibration": {"manifest": "c4_calibration.jsonl"},
+  "development": {"manifest": "c4_development.jsonl"},
+  "wikitext": {"manifest": "wikitext2_test_windows.jsonl"},
+  "c4_validation": {"manifest": "c4_validation_windows.jsonl"},
+  "hellaswag": {"manifest": "hellaswag_validation.jsonl"}
+}

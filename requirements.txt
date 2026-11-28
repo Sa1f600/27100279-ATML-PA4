@@ -1,0 +1,4 @@
+# PA4 cache-editing dependency pins.
+# Use the course environment lock for all other dependencies.
+transformers==4.57.1
+huggingface_hub==0.36.2

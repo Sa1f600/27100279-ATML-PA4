@@ -1,0 +1,21 @@
+# Local environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.cache/
+.ipynb_checkpoints/
+.DS_Store
+.env
+wandb/
+
+# Downloaded or generated datasets
+/data/raw/
+/data/downloads/
+/data/prefix_banks/
+
+# Model weights and checkpoints
+/checkpoints/*
+!/checkpoints/.gitkeep
+*.pt
+*.pth
+*.safetensors
