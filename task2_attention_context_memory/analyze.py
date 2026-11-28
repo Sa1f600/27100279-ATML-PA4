@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from .kv_storage import POLICIES
-from .utils import save
+from .utils import log_progress, save
 
 KV_METRICS = ("correct", "answer_nll", "post_question_kl_fp16_to_policy",
               "evidence_fp16_retained", "prefix_serialized_bytes", "prefix_fraction_of_fp16",
@@ -242,10 +242,15 @@ def main():
     args = parser.parse_args()
     output = args.results / "summary"
     args.figures.mkdir(parents=True, exist_ok=True)
+    log_progress(f"Analysis: reading saved results from {args.results}")
     if (args.results / "attention.json").is_file():
+        log_progress("Analysis: summarizing attention benchmarks")
         attention_report(args.results / "attention.json", output, args.figures)
+    log_progress("Analysis: summarizing MQAR experiments")
     mqar_report(args.results / "mqar", output, args.figures)
+    log_progress("Analysis: summarizing KV retrieval and systems results")
     kv_report(args.results / "kv", output, args.figures)
+    log_progress(f"Analysis complete. Summary: {output}. Figures: {args.figures}")
 
 
 if __name__ == "__main__":

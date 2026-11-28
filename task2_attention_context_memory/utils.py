@@ -4,9 +4,18 @@ import gzip
 import hashlib
 import json
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import torch
+
+
+def log_progress(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def format_duration(seconds):
+    return str(timedelta(seconds=round(seconds)))
 
 
 def read_jsonl(path):
@@ -49,14 +58,16 @@ def measure_once(function, device):
     return result, (time.perf_counter() - start) * 1000
 
 
-def timed(function, device, repetitions, warmups=2):
+def timed(function, device, repetitions, warmups=2, progress_label=None):
+    if progress_label:
+        log_progress(f"{progress_label}: {warmups} warmups, then {repetitions} measured repetitions")
     if device.type == "cuda":
         torch.cuda.empty_cache()
     for _ in range(warmups):
         function()
     sync(device)
     milliseconds, allocated, reserved = [], [], []
-    for _ in range(repetitions):
+    for repeat in range(1, repetitions + 1):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
         result, latency = measure_once(function, device)
@@ -65,6 +76,8 @@ def timed(function, device, repetitions, warmups=2):
             allocated.append(torch.cuda.max_memory_allocated(device))
             reserved.append(torch.cuda.max_memory_reserved(device))
         del result
+        if progress_label and repeat in {1, (repetitions + 1) // 2, repetitions}:
+            log_progress(f"{progress_label}: repetition {repeat}/{repetitions} ({latency:.1f} ms)")
     return {"ms": milliseconds, "peak_allocated_bytes": max(allocated, default=None),
             "peak_reserved_bytes": max(reserved, default=None)}
 

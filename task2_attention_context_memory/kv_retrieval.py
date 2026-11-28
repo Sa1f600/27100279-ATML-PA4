@@ -16,12 +16,13 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, __vers
 from transformers.cache_utils import DynamicCache
 
 from .kv_storage import POLICIES, bytes_of, compress, reference_budget, token_bytes
-from .utils import digest, environment, errors, measure_once, read_jsonl, save, timed
+from .utils import digest, environment, errors, log_progress, measure_once, read_jsonl, save, timed
 
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 ANSWER = re.compile(r"(?<!\d)\d{5}(?!\d)")
 QUESTION_MARKER = "\nQUESTION_BEGIN\n"
 CASES = Path("data/kv_retrieval/kv_retrieval_cases.jsonl.gz")
+PRE_PROGRESS_SHA256 = "b52171d46c10a377f6448d2e6ff245ca0a14ca6a417c7a17abacda996179efb0"
 
 
 def prepare_prompt(row, tokenizer):
@@ -162,7 +163,7 @@ def peak(device):
 
 
 @torch.inference_mode()
-def evaluate_case(model, tokenizer, row, device, max_new, check_generation):
+def evaluate_case(model, tokenizer, row, device, max_new, check_generation, progress_label=None):
     prefix_ids, suffix_ids, evidence, question = prepare_prompt(row, tokenizer)
     prefix = torch.tensor([prefix_ids], device=device)
     suffix = torch.tensor([suffix_ids], device=device)
@@ -170,11 +171,15 @@ def evaluate_case(model, tokenizer, row, device, max_new, check_generation):
     absolute = lctx + lquestion
     full_ids = torch.cat((prefix, suffix), dim=-1)
 
+    if progress_label:
+        log_progress(f"{progress_label}: prefilling {lctx:,} context tokens")
     reset_peak(device)
     prefetched, prefill_ms = measure_once(lambda: prefill(model, prefix), device)
     pair = stack_cache(prefetched.past_key_values)
     del prefetched
     prefill_peak = peak(device)
+    if progress_label:
+        log_progress(f"{progress_label}: prefill finished in {prefill_ms:.1f} ms; scoring {lquestion} question tokens")
     (importance, split_logits), scoring_ms = measure_once(
         lambda: question_attention(model, pair, suffix, lctx), device
     )
@@ -190,7 +195,9 @@ def evaluate_case(model, tokenizer, row, device, max_new, check_generation):
     answer = tokenizer.encode(str(row["code"]).zfill(5), add_special_tokens=False)
     budget = reference_budget(pair)
     records = {}
-    for policy in POLICIES:
+    for index, policy in enumerate(POLICIES, 1):
+        if progress_label:
+            log_progress(f"{progress_label}: policy {index}/{len(POLICIES)} {policy}")
         reset_peak(device)
         (state, limit), encoding_ms = measure_once(lambda: compress(pair, policy, importance), device)
         pre_bytes = state.packed_bytes()
@@ -262,6 +269,7 @@ def evaluate_case(model, tokenizer, row, device, max_new, check_generation):
 
 @torch.inference_mode()
 def benchmark_systems(model, device, output, smoke=False):
+    log_progress(f"C systems: starting synthetic cache benchmarks on {device}")
     config = model.config
     head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     sizes = (1025,) if smoke else (2048, 4096)
@@ -276,24 +284,28 @@ def benchmark_systems(model, device, output, smoke=False):
                 row = {"policy": policy, "batch": batch, "length": length, "head_dim": head_dim,
                        "kv_heads": config.num_key_value_heads, "layers": config.num_hidden_layers}
                 rows.append(row)
+                label = f"C systems: batch {batch}, {length:,} tokens, {policy}"
                 try:
                     count = 2 if smoke else 10
                     generator = torch.Generator(device=device).manual_seed(6304 + length + batch)
                     pair = torch.randn(shape, device=device, dtype=torch.float16, generator=generator)
-                    row["encode"] = timed(lambda: compress(pair, policy, scores), device, count)
+                    row["encode"] = timed(lambda: compress(pair, policy, scores), device, count,
+                                          progress_label=f"{label} encode")
                     state, _ = compress(pair, policy, scores)
                     del pair
                     row["serialized_bytes"] = state.serialized_bytes()
                     if state.packed_bytes() != row["serialized_bytes"]:
                         raise ValueError("Packing tensor byte count differs from actual serialization")
-                    row["unpack"] = timed(state.decode, device, count)
+                    row["unpack"] = timed(state.decode, device, count, progress_label=f"{label} unpack")
                     row["decode_step_including_unpack_and_append"] = timed(
-                        lambda: advance(model, state.fork(), step, length), device, count
+                        lambda: advance(model, state.fork(), step, length), device, count,
+                        progress_label=f"{label} packed decode"
                     )
                     dense_reference = state.decode()
                     del state
                     row["dense_fp16_step_at_same_physical_length"] = timed(
-                        lambda: forward_cached(model, step, length, dense_reference), device, count
+                        lambda: forward_cached(model, step, length, dense_reference), device, count,
+                        progress_label=f"{label} dense reference"
                     )
                     del dense_reference
                     row["status"] = "ok"
@@ -303,7 +315,8 @@ def benchmark_systems(model, device, output, smoke=False):
                         torch.cuda.empty_cache()
                 save(output, {"environment": environment(device), "conditions": rows,
                               "synthetic": "seeded shared FP16 cache values; real model cached decode step"})
-                print(f"C systems: {batch=} {length=} {policy}: {row['status']}", flush=True)
+                log_progress(f"{label}: {row['status']}; results saved to {output}")
+    log_progress(f"C systems: finished {len(rows)} benchmark conditions")
 
 
 def load_cases(course):
@@ -336,13 +349,16 @@ def main():
     device = torch.device(args.device)
     torch.manual_seed(6304)
     torch.backends.cuda.matmul.allow_tf32 = False
+    log_progress(f"C {args.phase}: resolving {MODEL} on {device}")
     model_config = AutoConfig.from_pretrained(MODEL, revision=args.model_revision)
     revision = model_config._commit_hash
     if not revision:
         raise ValueError("Could not resolve a model commit")
+    log_progress(f"C {args.phase}: loading FP16 model and tokenizer at revision {revision}")
     tokenizer = AutoTokenizer.from_pretrained(MODEL, revision=revision)
     model = AutoModelForCausalLM.from_pretrained(MODEL, revision=revision, dtype=torch.float16,
                                                 attn_implementation="sdpa").to(device).eval()
+    log_progress(f"C {args.phase}: model ready")
     metadata = {"environment": environment(device), "model": MODEL, "revision": revision,
                 "transformers": __version__, "huggingface_hub": hub_version,
                 "tokenizer": tokenizer.name_or_path, "backend": "sdpa",
@@ -353,24 +369,40 @@ def main():
         save(args.output / "systems_metadata.json", metadata)
         benchmark_systems(model, device, args.output / "systems.json", args.smoke)
         return
+    log_progress(f"C quality: loading retrieval cases from {args.course / CASES}")
     rows, data_hash = load_cases(args.course)
     metadata["data_sha256"] = data_hash
     metadata["script_sha256"] = {name: digest(Path(__file__).with_name(name))
                                 for name in ("kv_retrieval.py", "kv_storage.py")}
-    signature = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
-    metadata["signature"] = signature
     manifest = args.output / "quality_metadata.json"
-    if manifest.exists() and json.loads(manifest.read_text()) != metadata:
-        raise ValueError("Run settings or data changed; choose a fresh output directory")
-    save(manifest, metadata)
-    for index, row in enumerate(rows[:1] if args.smoke else rows):
-        path = args.output / "cases" / f"{index:04d}.json"
+    signature = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+    if manifest.exists():
+        previous = json.loads(manifest.read_text())
+        if previous != dict(metadata, signature=signature):
+            legacy_digests = {**metadata["script_sha256"], "kv_retrieval.py": PRE_PROGRESS_SHA256}
+            legacy = dict(metadata, script_sha256=legacy_digests)
+            legacy_signature = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+            if previous != dict(legacy, signature=legacy_signature):
+                raise ValueError("Run settings or data changed; choose a fresh output directory")
+            signature = legacy_signature
+            log_progress("C quality: resuming results from before the logging update")
+    else:
+        save(manifest, dict(metadata, signature=signature))
+    cases = rows[:1] if args.smoke else rows
+    results_dir = args.output / "cases"
+    existing = sum((results_dir / f"{index:04d}.json").is_file() for index in range(len(cases)))
+    log_progress(f"C quality: {existing}/{len(cases)} prompts already saved")
+    for index, row in enumerate(cases):
+        path = results_dir / f"{index:04d}.json"
         if path.is_file():
             continue
-        result = evaluate_case(model, tokenizer, row, device, 16, index == 0)
+        label = f"C quality: prompt {index + 1}/{len(cases)} ({row['id']})"
+        log_progress(f"{label}: starting")
+        result = evaluate_case(model, tokenizer, row, device, 16, index == 0, progress_label=label)
         result["signature"] = signature
         save(path, result)
-        print(f"C quality: {index + 1}/{1 if args.smoke else len(rows)} ({row['id']})", flush=True)
+        log_progress(f"{label}: saved {path}")
+    log_progress(f"C quality: all {len(cases)} prompt results saved")
 
 
 if __name__ == "__main__":

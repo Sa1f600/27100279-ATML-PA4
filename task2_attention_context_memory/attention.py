@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from .utils import environment, errors, save, timed
+from .utils import environment, errors, log_progress, save, timed
 
 LENGTHS = (256, 512, 1024, 2048, 4096, 8192)
 SEED = 6304
@@ -124,11 +124,13 @@ def edge_checks(device):
 
 
 def run(device, output, lengths=LENGTHS, repetitions=10, max_reference_length=4096, tile=256):
+    log_progress(f"A: starting on {device}, {len(lengths)} sequence lengths; checking attention edge cases")
     results = {"environment": environment(device), "seed": SEED, "repetitions": repetitions,
                "shape": {"batch": 2, "heads": 4, "head_dim": 64}, "tile": tile,
                "dense_reference_max_length": max_reference_length,
                "edge_checks": edge_checks(device), "conditions": []}
-    for length in lengths:
+    for index, length in enumerate(lengths, 1):
+        log_progress(f"A: length {index}/{len(lengths)}, T={length:,}")
         generator = torch.Generator().manual_seed(SEED + length)
         inputs = [torch.randn(2, 4, length, 64, generator=generator).to(device) for _ in range(4)]
         upstream = inputs.pop()
@@ -138,9 +140,11 @@ def run(device, output, lengths=LENGTHS, repetitions=10, max_reference_length=40
             methods["tiled_128"] = partial(tiled_attention, tile=128)
         ref = None
         if length <= max_reference_length:
+            log_progress(f"A: T={length:,}, computing dense FP32 reference and gradients")
             try:
                 ref = forward_grad(dense, inputs, upstream)
             except torch.OutOfMemoryError:
+                log_progress(f"A: T={length:,}, dense FP32 reference ran out of memory")
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
         for dtype in (torch.float16, torch.float32):
@@ -151,8 +155,10 @@ def run(device, output, lengths=LENGTHS, repetitions=10, max_reference_length=40
                 results["conditions"].append(row)
                 for backward in (False, True):
                     phase = "forward_backward" if backward else "forward"
+                    label = f"A: T={length:,} {dtype} {name} {phase}"
                     if name == "dense" and length > max_reference_length:
                         row["status"][phase] = "skipped_dense_memory_limit"
+                        log_progress(f"{label}: skipped at the configured dense memory limit")
                         continue
 
                     def execute():
@@ -162,8 +168,9 @@ def run(device, output, lengths=LENGTHS, repetitions=10, max_reference_length=40
                             return function(*qkv)
 
                     try:
-                        row[phase] = timed(execute, device, repetitions)
+                        row[phase] = timed(execute, device, repetitions, progress_label=label)
                         if name == "sdpa":
+                            log_progress(f"{label}: checking SDPA dispatch")
                             row[phase]["dispatch"] = detect_sdpa_backend(qkv, backward)
                         if ref is not None:
                             observed = execute()
@@ -174,10 +181,12 @@ def run(device, output, lengths=LENGTHS, repetitions=10, max_reference_length=40
                         row["status"][phase] = "ok"
                     except (RuntimeError, NotImplementedError) as exc:
                         row["status"][phase] = f"{type(exc).__name__}: {exc}"
+                        log_progress(f"{label}: {row['status'][phase]}")
                         if device.type == "cuda":
                             torch.cuda.empty_cache()
                 save(output, results)
-            print(f"A: T={length}, {dtype} complete", flush=True)
+            log_progress(f"A: T={length:,} {dtype} complete; results saved to {output}")
+    log_progress(f"A: finished {len(results['conditions'])} benchmark conditions")
 
 
 def main():

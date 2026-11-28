@@ -134,6 +134,17 @@ python -m task2_attention_context_memory.kv_retrieval quality --smoke --output r
 python -m task2_attention_context_memory.kv_retrieval systems --smoke --output results/task2_smoke/kv
 ```
 
+For Kaggle, clone both repositories in `/kaggle/working` and run from the
+assignment repository. Pass `--course /kaggle/working/atml-pa4-datasets`
+to MQAR training, the intervention, and KV quality evaluation. Use Python
+unbuffered mode (`python -u`) for live notebook output.
+
+Part A and the KV systems benchmark log phases and measured repetitions.
+MQAR training logs the run number, step, loss, estimated time remaining
+for the current run, development and test progress, and checkpoint saves.
+Adjust the step interval with `--progress-every 25` (the default is 50).
+KV quality logs the current prompt and cache policy.
+
 Full experiments from the project root:
 
 ```bash
