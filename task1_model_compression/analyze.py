@@ -166,6 +166,8 @@ def plots(results, rows, allocation, destination):
                     y = [row[key] for row in series]
                 axis.plot(x, y, marker="o", label=family)
                 axis.set(xlabel=label, ylabel=title)
+                if mode == "pruning" and key.endswith("_ppl"):
+                    axis.set_yscale("log")
         if axes[0].has_data():
             axes[0].legend()
         fig.savefig(destination / f"task1_{mode}_tradeoff.png", dpi=180)
