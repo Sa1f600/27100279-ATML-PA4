@@ -18,10 +18,13 @@ from .run import ALPHAS, CONDITIONS, apply_condition, prepare_allocations
 
 
 class SimpleTokenizer:
+    vocab_size_checks = 0
+
     def encode(self, text, **kwargs):
         return [ord(character) for character in text]
 
     def __len__(self):
+        self.vocab_size_checks += 1
         return 256
 
 
@@ -72,7 +75,9 @@ class Task1Tests(unittest.TestCase):
             rows = [{"doc_id": 3, "start": 0, "text": "abcdef", "length": 3},
                     {"doc_id": 3, "start": 3, "text": "abcdef", "length": 3}]
             path.write_text(json.dumps(rows))
-            windows, _ = load_windows(SimpleTokenizer(), root, {"manifest": path.name}, expected_scored=4)
+            tokenizer = SimpleTokenizer()
+            windows, _ = load_windows(tokenizer, root, {"manifest": path.name}, expected_scored=4)
+            self.assertEqual(tokenizer.vocab_size_checks, 1)
             self.assertEqual(windows[1].tokens, [100, 101, 102])
             rows[1]["start"] = 2
             path.write_text(json.dumps(rows))

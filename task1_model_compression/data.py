@@ -100,6 +100,7 @@ def source_row(dataset, identifier):
 def load_windows(tokenizer, root, section, expected_sequences=None, expected_scored=None):
     rows, dataset, provenance = manifest_rows(root, section)
     fields = section.get("fields", {})
+    vocab_size = len(tokenizer)
 
     def field(row, name, default=None):
         key = fields.get(name, name)
@@ -148,7 +149,7 @@ def load_windows(tokenizer, root, section, expected_sequences=None, expected_sco
             tokens = document[start:] if length is None else document[start:start + int(length)]
         if length is not None and len(tokens) != int(length):
             raise ValueError(f"Requested token range exceeds available tokens for {window_id}")
-        if not isinstance(tokens, list) or not all(type(token) is int and 0 <= token < len(tokenizer) for token in tokens):
+        if not isinstance(tokens, list) or not all(type(token) is int and 0 <= token < vocab_size for token in tokens):
             raise ValueError(f"Invalid token IDs for {window_id}")
         if not 2 <= len(tokens) <= 512 or (expected_sequences is not None and len(tokens) != 512):
             raise ValueError(f"Invalid window length for {window_id}: {len(tokens)}")

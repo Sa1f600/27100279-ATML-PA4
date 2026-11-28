@@ -24,8 +24,11 @@ MODEL_ID = "Qwen/Qwen2.5-1.5B"
 SEED = 6304
 ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 SUITES = ("wikitext", "c4_validation")
-# The preceding runner differs only in progress reporting and can share results.
-PRE_LOGGING_CODE_SHA256 = "f4b49a2030bdaab82a670806a1b66c0e7e23736c7ad7a4820bf627ab9933fdbf"
+# Older runners used the same validation and evaluation rules.
+COMPATIBLE_CODE_SHA256 = (
+    "f4b49a2030bdaab82a670806a1b66c0e7e23736c7ad7a4820bf627ab9933fdbf",
+    "0a2f4a9f06e2ca42c1ec82c52c28e704b6a125787840d2f93ff0205b6f59d2bc",
+)
 
 
 @dataclass(frozen=True)
@@ -396,12 +399,15 @@ def main():
     if run_manifest.exists():
         previous = json.loads(run_manifest.read_text())
         if previous["signature"] != signature:
-            legacy_settings = dict(settings, runner_code_sha256=PRE_LOGGING_CODE_SHA256)
-            legacy_signature = hashlib.sha256(json.dumps(legacy_settings, sort_keys=True).encode()).hexdigest()
-            if previous["signature"] != legacy_signature:
+            compatible_signatures = {
+                hashlib.sha256(json.dumps(dict(settings, runner_code_sha256=digest),
+                                          sort_keys=True).encode()).hexdigest()
+                for digest in COMPATIBLE_CODE_SHA256
+            }
+            if previous["signature"] not in compatible_signatures:
                 raise ValueError("Run settings or data changed. Use a fresh output directory.")
-            signature = legacy_signature
-            log_progress("Resuming results from before the logging update")
+            signature = previous["signature"]
+            log_progress("Resuming results from an earlier runner with the same evaluation rules")
     else:
         save_json(run_manifest, dict(settings, signature=signature, model_load_seconds=load_seconds))
     examples_path = args.output / "hellaswag_inputs.json"
