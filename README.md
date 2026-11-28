@@ -107,3 +107,92 @@ Method and formatting references are [Wanda](https://arxiv.org/abs/2306.11695),
 The HellaSwag prompt cleanup and character-length normalization follow that
 task. The AWQ code implements projection-level scale search and compensation
 with dense reconstructed weights.
+
+## Task 2
+
+Task 2 uses the frozen MQAR and KV retrieval files bundled in the course
+dataset repository. Point `--course` at that checkout. The staff generator
+creates training examples locally. The downloaded Part 1 public selections
+are independent of these bundled assets.
+
+```bash
+git clone https://github.com/AbDu11aHHH/atml-pa4-datasets.git /content/atml-pa4-datasets
+python -m pip install -r requirements.txt
+python /content/atml-pa4-datasets/scripts/validate_assets.py
+python -m unittest -v task2_attention_context_memory.test_task2
+```
+
+Use the same CUDA environment for matched results. The smoke commands below
+write to a separate root. The MQAR smoke samples three training operators with
+two updates each, and the KV quality smoke runs all six policies on one
+staff prompt with the real Qwen checkpoint.
+
+```bash
+python -m task2_attention_context_memory.attention --smoke --output results/task2_smoke/attention.json
+python -m task2_attention_context_memory.mqar train --smoke --output results/task2_smoke/mqar --checkpoints checkpoints/task2_smoke/mqar
+python -m task2_attention_context_memory.kv_retrieval quality --smoke --output results/task2_smoke/kv
+python -m task2_attention_context_memory.kv_retrieval systems --smoke --output results/task2_smoke/kv
+```
+
+Full experiments from the project root:
+
+```bash
+python -u -m task2_attention_context_memory.attention
+python -u -m task2_attention_context_memory.mqar train
+python -u -m task2_attention_context_memory.mqar intervention
+python -u -m task2_attention_context_memory.mqar sweep
+python -u -m task2_attention_context_memory.kv_retrieval quality
+python -u -m task2_attention_context_memory.kv_retrieval systems
+python -m task2_attention_context_memory.analyze
+```
+
+- **Part A.** The dense reference explicitly computes masked FP32 scores.
+  The tiled version uses two-axis online softmax with FP32 accumulation and
+  Python-loop autograd. The timed backward includes the forward. SDPA dispatch
+  is recorded from the aten operators observed in a separate profiler pass.
+  Dense reference checks default to lengths at most 4,096 to bound memory.
+- **Part B.** All trained models use the same two-block backbone, same-position
+  64-class head, and prescribed AdamW schedule. Each seed uses independently
+  indexed examples within the staff training stream. Dense models are
+  evaluated with both their training operator and the test-only window.
+  The intervention uses the final development near-versus-far gap of the
+  K=16 mixed local/dilated baselines to select a single fixed curriculum.
+  It keeps model parameters, attention operators, and persistent state
+  identical to that comparator. The intervention plan is saved before
+  its evaluation. Checkpoints resume at the last prescribed evaluation step.
+  Training query metadata is stored once per shared generator stream.
+  The forward sweep reports dense mask storage and chunk-prefix tensors
+  where applicable. Top-k is a forward-only diagnostic with dense score computation.
+- **Part C.** Use Transformers 4.57.1 and Hugging Face Hub 0.36.2. Model
+  and tokenizer share a resolved checkpoint revision. Cache positions used
+  in masks follow physical length and the rotary embedding retains absolute
+  positions. One shared position ranking averages final question attention
+  over queries, heads, and layers. Gold code and character-span annotations
+  enter only the evaluation. The fixed decoder answer extractor takes the
+  first isolated five-digit sequence.
+- **Packed cache.** Each complete group of 64 stores unsigned low-bit codes
+  in little-endian bit order with one FP16 scale and one FP16 offset.
+  The code uses nearest-even rounding and an affine min offset. Partial token
+  groups remain FP16. Eviction and hybrid store shared FP16 position indices
+  as int32. The packed byte stream has implicit tensor geometry and contains
+  only the tensor payloads and metadata. Quantized caches decode to FP16
+  for ordinary SDPA. Timings report actual pack, unpack, and cached model
+  decode. Per-case allocated peaks include the shared FP16 prefix reserved
+  for reuse across policies, while the independent systems timings release
+  the synthetic source tensor after each encode. The reference matrix bases
+  the matched budget on the actual pre-question context length.
+
+Results go to `results/task2/`, checkpoints to `checkpoints/task2/mqar/`,
+and plots to `report/figures/task2/`. The full MQAR suite contains 39 baseline
+training runs plus three intervention runs. Use `mqar train --seeds 6304`
+to split baseline work across sessions, preserving a shared output and
+checkpoint directory for the eventual intervention. The quality runner
+saves a result after every retrieval prompt.
+
+The MQAR stream and frozen assets come from the
+[course dataset repository](https://github.com/AbDu11aHHH/atml-pa4-datasets).
+Method references are [FlashAttention](https://arxiv.org/abs/2205.14135),
+[linear attention](https://arxiv.org/abs/2006.16236),
+[SnapKV](https://arxiv.org/abs/2404.14469), and [KIVI](https://arxiv.org/abs/2402.02750).
+The question-attention ranking and two quantization layouts implement the
+assignment's fixed adaptations of those methods.
