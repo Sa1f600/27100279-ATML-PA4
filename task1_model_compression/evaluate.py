@@ -7,6 +7,10 @@ import torch
 import torch.nn.functional as F
 
 
+def log_progress(message):
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
 def synchronize(device):
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -20,9 +24,13 @@ def chunks(items, size):
 
 
 @torch.inference_mode()
-def conditional_nll(model, requests, batch_size, logits_chunk, device, pad_token):
+def conditional_nll(model, requests, batch_size, logits_chunk, device, pad_token, progress_label=None):
     """Pair each target token with the preceding position's logits."""
     results = []
+    if progress_label:
+        start = time.perf_counter()
+        next_report = min(32, len(requests))
+        log_progress(f"{progress_label}: scoring {len(requests):,} requests")
     for batch in chunks(requests, batch_size):
         length = max(len(tokens) - 1 for tokens, _ in batch)
         padded = [tokens[:-1] + [pad_token] * (length - len(tokens) + 1) for tokens, _ in batch]
@@ -45,6 +53,10 @@ def conditional_nll(model, requests, batch_size, logits_chunk, device, pad_token
         if not torch.isfinite(sums).all():
             raise FloatingPointError("Non-finite conditional NLL")
         results.extend(sums.tolist())
+        if progress_label and (len(results) >= next_report or len(results) == len(requests)):
+            log_progress(f"{progress_label}: {len(results):,}/{len(requests):,} requests "
+                         f"({time.perf_counter() - start:.1f}s)")
+            next_report = len(results) + 128
     return results
 
 
@@ -81,12 +93,15 @@ def hellaswag(model, examples, settings):
 
 
 @torch.inference_mode()
-def benchmark(model, device, token, repetitions=5, warmups=2, prompt_sizes=(512, 2048), decode_steps=64):
+def benchmark(model, device, token, repetitions=5, warmups=2, prompt_sizes=(512, 2048), decode_steps=64,
+              progress=False):
     """Time prefilling and exactly 64 cached forwards on a matched forced continuation."""
     figures = {"execution": "dense FP16", "repetitions": repetitions, "warmups": warmups,
                "batch_size": 1, "forced_token_id": token, "decode_steps": decode_steps, "prompts": {}}
     step = torch.full((1, 1), token, device=device, dtype=torch.long)
     for length in prompt_sizes:
+        if progress:
+            log_progress(f"Benchmark: {length:,}-token prompt, {warmups} warmups and {repetitions} repetitions")
         input_ids = step.expand(1, length).contiguous()
         prefill_ms, decode_ms, peaks = [], [], []
         for run in range(warmups + repetitions):
@@ -110,6 +125,9 @@ def benchmark(model, device, token, repetitions=5, warmups=2, prompt_sizes=(512,
                 decode_ms.append(decode)
                 if device.type == "cuda":
                     peaks.append(torch.cuda.max_memory_allocated(device))
+                if progress:
+                    log_progress(f"Benchmark: {length:,} tokens, repetition {len(prefill_ms)}/{repetitions}, "
+                                 f"prefill {prefill:.1f} ms, decode {decode:.1f} ms")
             del output, cache
         figures["prompts"][str(length)] = {
             "prefill_ms": prefill_ms, "decode_ms": decode_ms,

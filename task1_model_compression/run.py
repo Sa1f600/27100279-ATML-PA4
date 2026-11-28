@@ -18,12 +18,14 @@ from .compression import (
     projections, prune, quantize, quantized_bytes, squared_error, uniform_zeroes,
 )
 from .data import load_hellaswag, load_windows
-from .evaluate import benchmark, hellaswag, perplexity, synchronize
+from .evaluate import benchmark, hellaswag, log_progress, perplexity, synchronize
 
 MODEL_ID = "Qwen/Qwen2.5-1.5B"
 SEED = 6304
 ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 SUITES = ("wikitext", "c4_validation")
+# The preceding runner differs only in progress reporting and can share results.
+PRE_LOGGING_CODE_SHA256 = "f4b49a2030bdaab82a670806a1b66c0e7e23736c7ad7a4820bf627ab9933fdbf"
 
 
 @dataclass(frozen=True)
@@ -62,13 +64,17 @@ def save_json(path, payload):
     temporary.replace(path)
 
 
-def prepare_allocations(shapes, stats, excluded):
+def prepare_allocations(shapes, stats, excluded, progress=False):
     start = time.perf_counter()
     sensitivity = {name: row["pruning"]["relative_removed_diagonal_energy"] for name, row in stats.items()}
+    if progress:
+        log_progress("Allocation: fitting adaptive pruning budgets")
     pruning = {level: allocate_pruning(shapes, sensitivity, level / 100) for level in (50, 75)}
     prune_seconds = time.perf_counter() - start
     quantization, reports = {}, {}
     for level in (4, 3):
+        if progress:
+            log_progress(f"Allocation: fitting mixed precision at the INT{level} byte budget")
         start = time.perf_counter()
         losses = {
             name: {bits: entry["relative_mse"] for bits, entry in row["quantization"].items()}
@@ -79,6 +85,9 @@ def prepare_allocations(shapes, stats, excluded):
         report["model_byte_budget"] = excluded + report["eligible_byte_budget"]
         report["model_packed_bytes"] = excluded + report["eligible_packed_bytes"]
         report["allocation_seconds"] = time.perf_counter() - start
+        if progress:
+            log_progress(f"Allocation: INT{level} budget fitted in {report['allocation_seconds']:.1f}s "
+                         f"({report['optimizer_message']})")
     return pruning, quantization, reports, prune_seconds
 
 
@@ -303,11 +312,13 @@ def main():
     torch.backends.cuda.matmul.allow_tf32 = False
     args.output.mkdir(parents=True, exist_ok=True)
 
+    log_progress(f"Resolving checkpoint and tokenizer for {MODEL_ID} on {device}")
     model_config = AutoConfig.from_pretrained(MODEL_ID, revision=args.model_revision)
     revision = model_config._commit_hash
     if not revision:
         raise ValueError("Model checkpoint revision could not be resolved")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=revision)
+    log_progress("Loading calibration and development manifests")
     calibration, calibration_source = load_windows(
         tokenizer, args.data_root, data_config["calibration"], expected_sequences=128
     )
@@ -315,6 +326,7 @@ def main():
         tokenizer, args.data_root, data_config["development"], expected_sequences=32
     )
     check_disjoint(calibration_source, dev_source)
+    log_progress(f"Loading FP16 model at revision {revision}")
     start = time.perf_counter()
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID, revision=revision, torch_dtype=torch.float16,
@@ -329,9 +341,9 @@ def main():
     shapes = {name: tuple(weight.shape) for name, weight in originals.items()}
     load_seconds = time.perf_counter() - start
 
-    print("Collecting baseline calibration statistics and fitting allocations", flush=True)
-    stats, timing = calibrate(model, calibration, device, args.calibration_batch_size, ALPHAS)
-    pruning, quantization, quant_reports, prune_seconds = prepare_allocations(shapes, stats, excluded)
+    log_progress(f"Model ready: {len(modules)} eligible projections in {load_seconds:.1f}s")
+    stats, timing = calibrate(model, calibration, device, args.calibration_batch_size, ALPHAS, progress=True)
+    pruning, quantization, quant_reports, prune_seconds = prepare_allocations(shapes, stats, excluded, progress=True)
     allocation_record = {
         "pruning_zero_counts": pruning, "quantization_bits": quantization,
         "mixed_precision_optimizer": quant_reports, "pruning_allocation_seconds": prune_seconds,
@@ -351,11 +363,14 @@ def main():
     else:
         save_json(allocation_path, allocation_record)
 
+    log_progress(f"Allocations ready: {allocation_path}")
     windows, sources = {}, {"calibration": calibration_source, "development": dev_source}
     for suite in SUITES:
+        log_progress(f"Loading evaluation windows: {suite}")
         windows[suite], sources[suite] = load_windows(
             tokenizer, args.data_root, data_config[suite], expected_scored=50_000
         )
+    log_progress("Loading and tokenizing HellaSwag examples")
     examples, sources["hellaswag"] = load_hellaswag(tokenizer, args.data_root, data_config["hellaswag"])
     examples_fingerprint = hashlib.sha256(json.dumps(
         [(item.id, item.context, item.choices, item.label, item.sequences) for item in examples]
@@ -379,8 +394,14 @@ def main():
     run_manifest = args.output / "run.json"
     signature = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
     if run_manifest.exists():
-        if json.loads(run_manifest.read_text())["signature"] != signature:
-            raise ValueError("Run settings or data changed. Use a fresh output directory.")
+        previous = json.loads(run_manifest.read_text())
+        if previous["signature"] != signature:
+            legacy_settings = dict(settings, runner_code_sha256=PRE_LOGGING_CODE_SHA256)
+            legacy_signature = hashlib.sha256(json.dumps(legacy_settings, sort_keys=True).encode()).hexdigest()
+            if previous["signature"] != legacy_signature:
+                raise ValueError("Run settings or data changed. Use a fresh output directory.")
+            signature = legacy_signature
+            log_progress("Resuming results from before the logging update")
     else:
         save_json(run_manifest, dict(settings, signature=signature, model_load_seconds=load_seconds))
     examples_path = args.output / "hellaswag_inputs.json"
@@ -398,9 +419,9 @@ def main():
         path = args.output / f"{condition.name}.json"
         error_file = args.output / f"{condition.name}.error.json"
         if path.exists():
-            print(f"Skipping completed condition {condition.name}", flush=True)
+            log_progress(f"Skipping completed condition {condition.name}")
             continue
-        print(f"Running {condition.name}", flush=True)
+        log_progress(f"Running {condition.name}: applying weights and measuring compression diagnostics")
         try:
             resources, compensation = apply_condition(
                 model, modules, originals, stats, condition, pruning, quantization, excluded, device
@@ -409,19 +430,28 @@ def main():
                 scale_file = args.output / f"{condition.name}.channel_scales.npz"
                 np.savez_compressed(scale_file, **compensation)
                 resources["compensating_channel_scales"] = scale_file.name
-            timings = benchmark(model, device, trace_token, repetitions=args.repetitions)
+            log_progress(f"{condition.name}: starting latency and memory benchmarks")
+            timings = benchmark(model, device, trace_token, repetitions=args.repetitions, progress=True)
             result = {
                 "condition": condition.name, "family": condition.family, "level": condition.level,
                 "model_signature": signature, "resources": resources, "timings": timings,
-                "development": perplexity(model, development, eval_settings),
-                "perplexity": {name: perplexity(model, windows[name], eval_settings) for name in SUITES},
-                "hellaswag": hellaswag(model, examples[:condition.hellaswag_size], eval_settings),
+                "development": perplexity(model, development,
+                                          dict(eval_settings, progress_label=f"{condition.name} development")),
+                "perplexity": {
+                    name: perplexity(model, windows[name],
+                                     dict(eval_settings, progress_label=f"{condition.name} {name}"))
+                    for name in SUITES
+                },
+                "hellaswag": hellaswag(model, examples[:condition.hellaswag_size],
+                                       dict(eval_settings, progress_label=f"{condition.name} HellaSwag choices")),
             }
             save_json(path, result)
+            log_progress(f"{condition.name}: saved {path}")
             error_file.unlink(missing_ok=True)
         except (torch.OutOfMemoryError, FloatingPointError) as exc:
             save_json(error_file, {"condition": condition.name, "error": str(exc), "type": type(exc).__name__})
             failures.append(condition.name)
+            log_progress(f"{condition.name}: {type(exc).__name__}; details saved to {error_file}")
         if failures and device.type == "cuda":
             torch.cuda.empty_cache()
     if failures:
